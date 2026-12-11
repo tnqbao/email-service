@@ -6,6 +6,8 @@ import type {
 
 import type { ProcessingResult } from "@/application/processors/result";
 import type { WorkerPool } from "@/shared/concurrency/pool";
+import type { Logger } from "@/shared/logger/logger";
+import type { MetricsRecorder } from "@/shared/metrics/metrics";
 
 export interface QueueMessageProcessor {
     process(
@@ -38,6 +40,8 @@ export interface CloudflareQueueConsumerOptions {
     readonly terminalFailureHandler?: TerminalFailureHandler;
     readonly retryDelayCalculator?: RetryDelayCalculator;
     readonly defaultRetryDelaySeconds?: number;
+    readonly logger?: Logger;
+    readonly metrics?: MetricsRecorder;
 }
 
 const MAX_CLOUDFLARE_RETRY_DELAY_SECONDS = 43_200;
@@ -59,6 +63,8 @@ export class CloudflareQueueConsumer {
             return;
         }
 
+        this.options.metrics?.incrementReceived(batch.messages.length);
+
         await this.workerPool.execute(
             batch.messages,
             async (message: Message<unknown>): Promise<void> => {
@@ -70,6 +76,7 @@ export class CloudflareQueueConsumer {
     private async handleMessage(
         message: Message<unknown>,
     ): Promise<void> {
+        const startedAt = Date.now();
         let result: ProcessingResult;
 
         try {
@@ -77,12 +84,34 @@ export class CloudflareQueueConsumer {
                 attempt: message.attempts,
             });
         } catch {
+            this.options.metrics?.incrementRetry();
+            this.options.metrics?.recordProcessingLatency(
+                Date.now() - startedAt,
+            );
+            this.options.logger?.error("Unexpected queue adapter failure", {
+                queueMessageId: message.id,
+                attempt: message.attempts,
+                status: "retry",
+                errorCode: "ADAPTER_ERROR",
+                durationMs: Date.now() - startedAt,
+            });
             this.retryMessage(message);
             return;
         }
 
+        const durationMs = Date.now() - startedAt;
+        this.options.metrics?.recordProcessingLatency(durationMs);
+
         switch (result.status) {
             case "success": {
+                this.options.metrics?.incrementSucceeded();
+                this.options.logger?.info("Message processed successfully", {
+                    queueMessageId: message.id,
+                    attempt: message.attempts,
+                    provider: result.result.provider,
+                    status: "success",
+                    durationMs,
+                });
                 message.ack();
                 return;
             }
@@ -101,10 +130,19 @@ export class CloudflareQueueConsumer {
                         message,
                         result.code,
                         result.reason,
+                        durationMs,
                     );
                     return;
                 }
 
+                this.options.metrics?.incrementRetry();
+                this.options.logger?.warn("Message scheduled for retry", {
+                    queueMessageId: message.id,
+                    attempt: message.attempts,
+                    status: "retry",
+                    errorCode: result.code,
+                    durationMs,
+                });
                 this.retryMessage(message, result.retryAfterMs);
                 return;
             }
@@ -114,6 +152,7 @@ export class CloudflareQueueConsumer {
                     message,
                     result.code,
                     result.reason,
+                    durationMs,
                 );
                 return;
             }
@@ -124,6 +163,7 @@ export class CloudflareQueueConsumer {
         message: Message<unknown>,
         code: string,
         reason: string,
+        durationMs: number,
     ): Promise<void> {
         if (this.options.terminalFailureHandler) {
             try {
@@ -134,12 +174,32 @@ export class CloudflareQueueConsumer {
                     reason,
                     body: message.body,
                 });
+                this.options.metrics?.incrementDeadLetter();
             } catch {
+                this.options.metrics?.incrementRetry();
+                this.options.logger?.error(
+                    "Failed to record terminal failure; retrying message",
+                    {
+                        queueMessageId: message.id,
+                        attempt: message.attempts,
+                        status: "retry",
+                        errorCode: "DLQ_ERROR",
+                        durationMs,
+                    },
+                );
                 this.retryMessage(message);
                 return;
             }
         }
 
+        this.options.metrics?.incrementPermanentFailure();
+        this.options.logger?.error("Message permanently failed", {
+            queueMessageId: message.id,
+            attempt: message.attempts,
+            status: "failed",
+            errorCode: code,
+            durationMs,
+        });
         message.ack();
     }
 
