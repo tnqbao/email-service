@@ -5,10 +5,13 @@
   "description": "Multi-runtime email service following Hexagonal Architecture (Ports & Adapters)",
   "type": "module",
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/bootstrap/standalone.js",
+    "build": "npm run build:cloudflare",
+    "build:cloudflare": "wrangler deploy --config deployments/cloudflare/wrangler.toml --dry-run --outdir dist/cloudflare",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
     "test": "vitest run",
+    "test:unit": "vitest run src",
+    "test:integration": "vitest run tests",
     "test:watch": "vitest"
   },
   "devDependencies": {
