@@ -20,6 +20,15 @@ import {
     RendererError,
 } from "../errors/renderer";
 
+import {
+    createFailedEvent,
+    createSentEvent,
+} from "../events/factory";
+
+import type {
+    OutboxDispatcher,
+} from "../services/outbox-dispatcher";
+
 import type {
     SendUseCase,
 } from "../use-cases/send";
@@ -28,10 +37,20 @@ import type {
     ProcessingResult,
 } from "./result";
 
+export interface MessageProcessorOptions {
+    readonly outboxDispatcher?: OutboxDispatcher;
+    readonly serviceSource?: string;
+}
+
 export class MessageProcessor {
+    private readonly serviceSource: string;
+
     constructor(
         private readonly sendUseCase: SendUseCase,
-    ) {}
+        private readonly options: MessageProcessorOptions = {},
+    ) {
+        this.serviceSource = options.serviceSource ?? "email-service";
+    }
 
     async process(
         message: unknown,
@@ -57,12 +76,53 @@ export class MessageProcessor {
                 variables: event.data.variables,
             });
 
+            if (this.options.outboxDispatcher) {
+                try {
+                    const sentEvent = await createSentEvent({
+                        serviceSource: this.serviceSource,
+                        requestId: event.id,
+                        requestSource: event.source,
+                        to: event.data.to,
+                        provider: result.provider,
+                        messageId: result.messageId,
+                    });
+                    await this.options.outboxDispatcher.enqueueAndPublish(
+                        sentEvent,
+                    );
+                } catch {
+                    // Do not resend email solely because result-event publication failed
+                }
+            }
+
             return {
                 status: "success",
                 result,
             };
         } catch (error: unknown) {
-            return this.handleError(error);
+            const classified = this.handleError(error);
+
+            if (
+                classified.status === "failed" &&
+                this.options.outboxDispatcher
+            ) {
+                try {
+                    const failedEvent = await createFailedEvent({
+                        serviceSource: this.serviceSource,
+                        requestId: event.id,
+                        requestSource: event.source,
+                        to: event.data.to,
+                        code: classified.code,
+                        reason: classified.reason,
+                    });
+                    await this.options.outboxDispatcher.enqueueAndPublish(
+                        failedEvent,
+                    );
+                } catch {
+                    // Best-effort failure event enqueue
+                }
+            }
+
+            return classified;
         }
     }
 
