@@ -1,6 +1,6 @@
-import type { EmailAddress } from "../value-objects/email-address";
+import type { EmailAddress } from "../value-objects/address";
 
-export interface Email {
+export interface EmailMessage {
     readonly id: string;
     readonly to: EmailAddress;
     readonly subject: string;
