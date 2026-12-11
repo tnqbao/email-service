@@ -1,0 +1,44 @@
+name = "email-service"
+main = "../../src/bootstrap/cloudflare.ts"
+compatibility_date = "2026-01-01"
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+EMAIL_PROVIDER = "resend"
+EMAIL_FROM = "noreply@example.com"
+REQUEST_TIMEOUT_MS = "10000"
+WORKER_CONCURRENCY = "5"
+RETRY_MAX_ATTEMPTS = "5"
+RETRY_BASE_DELAY_MS = "5000"
+RETRY_MAX_DELAY_MS = "300000"
+RETRY_JITTER = "true"
+LOG_LEVEL = "info"
+LOG_ENABLED = "true"
+LEASE_DURATION_MS = "60000"
+SERVICE_SOURCE = "email-service"
+
+[[d1_databases]]
+binding = "EMAIL_DB"
+database_name = "email-service-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "../../src/adapters/outbound/persistence/d1/migrations"
+
+[[queues.consumers]]
+queue = "email-requests"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "email-requests-dlq"
+
+[[queues.producers]]
+binding = "EMAIL_EVENTS_QUEUE"
+queue = "email-events"
+
+[[queues.producers]]
+binding = "EMAIL_DLQ"
+queue = "email-requests-dlq"
