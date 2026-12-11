@@ -20,6 +20,7 @@
     "wrangler": "^4.173.1"
   },
   "dependencies": {
-    "handlebars": "^4.7.10"
+    "handlebars": "^4.7.10",
+    "zod": "^4.6.7"
   }
 }
