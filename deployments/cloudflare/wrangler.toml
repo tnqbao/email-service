@@ -25,7 +25,7 @@ SERVICE_SOURCE = "email-service"
 [[d1_databases]]
 binding = "EMAIL_DB"
 database_name = "email-service-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "9e407173-529f-4223-be4c-a5bd51d8a87a"
 migrations_dir = "../../src/adapters/outbound/persistence/d1/migrations"
 
 [[queues.consumers]]
