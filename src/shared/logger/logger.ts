@@ -33,7 +33,7 @@ const LEVEL_WEIGHT: Readonly<Record<LogLevel, number>> = {
     error: 40,
 };
 
-const FORBIDDEN_KEY_PATTERNS = [
+const FORBIDDEN_KEY_PATTERNS: readonly string[] = [
     "apikey",
     "api_key",
     "authorization",
@@ -57,6 +57,14 @@ function isForbiddenKey(key: string): boolean {
     );
 }
 
+function isLoggablePrimitive(value: unknown): boolean {
+    return (
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+    );
+}
+
 function sanitizeContext(
     context?: LogContext,
 ): Record<string, unknown> | undefined {
@@ -67,17 +75,15 @@ function sanitizeContext(
     const sanitized: Record<string, unknown> = {};
 
     for (const [key, value] of Object.entries(context)) {
-        if (value === undefined || isForbiddenKey(key)) {
+        const shouldSkip =
+            value === undefined ||
+            isForbiddenKey(key) ||
+            !isLoggablePrimitive(value);
+        if (shouldSkip) {
             continue;
         }
 
-        if (
-            typeof value === "string" ||
-            typeof value === "number" ||
-            typeof value === "boolean"
-        ) {
-            sanitized[key] = value;
-        }
+        sanitized[key] = value;
     }
 
     return Object.keys(sanitized).length > 0 ? sanitized : undefined;

@@ -1,5 +1,6 @@
 import type { D1Database } from "@cloudflare/workers-types";
 
+import { ERROR_CODES, ERROR_REASONS } from "@/application/errors/codes";
 import type {
     ClaimRequest,
     ClaimResult,
@@ -9,6 +10,9 @@ import type {
     MarkSentInput,
     TransitionResult,
 } from "@/application/ports/repository";
+
+const EXPECTED_UPDATED_ROWS = 1;
+const UNKNOWN_PROVIDER = "unknown";
 
 interface ClaimRow {
     readonly attempt_count: number;
@@ -80,53 +84,7 @@ export class D1EmailRepository implements EmailRepository {
             };
         }
 
-        const existing = await this.db
-            .prepare(
-                `SELECT
-                    status,
-                    payload_hash,
-                    provider,
-                    provider_message_id,
-                    error_code,
-                    error_reason,
-                    lease_expires_at
-                FROM email_requests
-                WHERE request_source = ? AND request_id = ?`,
-            )
-            .bind(input.requestSource, input.requestId)
-            .first<ExistingRow>();
-
-        if (existing === null) {
-            throw new Error(
-                "Inconsistent repository state: claim rejected without existing record",
-            );
-        }
-
-        if (existing.payload_hash !== input.payloadHash) {
-            return { status: "payload_conflict" };
-        }
-
-        if (existing.status === "sent") {
-            return {
-                status: "already_sent",
-                provider: existing.provider ?? "unknown",
-                messageId: existing.provider_message_id ?? "",
-            };
-        }
-
-        if (existing.status === "failed") {
-            return {
-                status: "already_failed",
-                errorCode: existing.error_code ?? "FAILED",
-                errorReason:
-                    existing.error_reason ?? "Request previously failed",
-            };
-        }
-
-        return {
-            status: "in_progress",
-            leaseExpiresAt: existing.lease_expires_at ?? input.nowMs,
-        };
+        return this.resolveRejectedClaim(input);
     }
 
     async markSent(input: MarkSentInput): Promise<TransitionResult> {
@@ -156,44 +114,29 @@ export class D1EmailRepository implements EmailRepository {
             )
             .run();
 
-        return result.meta.changes === 1 ? "updated" : "stale_owner";
+        return result.meta.changes === EXPECTED_UPDATED_ROWS
+            ? "updated"
+            : "stale_owner";
     }
 
     async markRetryableFailed(
         input: MarkFailedInput,
     ): Promise<TransitionResult> {
-        const result = await this.db
-            .prepare(
-                `UPDATE email_requests
-                SET status = 'retryable_failed',
-                    lease_owner = NULL,
-                    lease_expires_at = NULL,
-                    error_code = ?,
-                    error_reason = ?,
-                    updated_at = ?
-                WHERE request_source = ?
-                  AND request_id = ?
-                  AND status = 'processing'
-                  AND lease_owner = ?`,
-            )
-            .bind(
-                input.errorCode,
-                input.errorReason,
-                input.nowMs,
-                input.requestSource,
-                input.requestId,
-                input.ownerId,
-            )
-            .run();
-
-        return result.meta.changes === 1 ? "updated" : "stale_owner";
+        return this.markFailureState("retryable_failed", input);
     }
 
     async markFailed(input: MarkFailedInput): Promise<TransitionResult> {
+        return this.markFailureState("failed", input);
+    }
+
+    private async markFailureState(
+        targetStatus: "retryable_failed" | "failed",
+        input: MarkFailedInput,
+    ): Promise<TransitionResult> {
         const result = await this.db
             .prepare(
                 `UPDATE email_requests
-                SET status = 'failed',
+                SET status = ?,
                     lease_owner = NULL,
                     lease_expires_at = NULL,
                     error_code = ?,
@@ -205,6 +148,7 @@ export class D1EmailRepository implements EmailRepository {
                   AND lease_owner = ?`,
             )
             .bind(
+                targetStatus,
                 input.errorCode,
                 input.errorReason,
                 input.nowMs,
@@ -214,6 +158,60 @@ export class D1EmailRepository implements EmailRepository {
             )
             .run();
 
-        return result.meta.changes === 1 ? "updated" : "stale_owner";
+        return result.meta.changes === EXPECTED_UPDATED_ROWS
+            ? "updated"
+            : "stale_owner";
+    }
+
+    private async resolveRejectedClaim(
+        input: ClaimRequest,
+    ): Promise<ClaimResult> {
+        const existing = await this.db
+            .prepare(
+                `SELECT
+                    status,
+                    payload_hash,
+                    provider,
+                    provider_message_id,
+                    error_code,
+                    error_reason,
+                    lease_expires_at
+                FROM email_requests
+                WHERE request_source = ? AND request_id = ?`,
+            )
+            .bind(input.requestSource, input.requestId)
+            .first<ExistingRow>();
+
+        if (existing === null) {
+            throw new Error(
+                "Inconsistent repository state: claim rejected without existing record",
+            );
+        }
+
+        if (existing.payload_hash !== input.payloadHash) {
+            return { status: "payload_conflict" };
+        }
+
+        if (existing.status === "sent") {
+            return {
+                status: "already_sent",
+                provider: existing.provider ?? UNKNOWN_PROVIDER,
+                messageId: existing.provider_message_id ?? "",
+            };
+        }
+
+        if (existing.status === "failed") {
+            return {
+                status: "already_failed",
+                errorCode: existing.error_code ?? ERROR_CODES.FAILED,
+                errorReason:
+                    existing.error_reason ?? ERROR_REASONS[ERROR_CODES.FAILED],
+            };
+        }
+
+        return {
+            status: "in_progress",
+            leaseExpiresAt: existing.lease_expires_at ?? input.nowMs,
+        };
     }
 }

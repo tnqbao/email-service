@@ -5,6 +5,12 @@ export interface RetryPolicyConfig {
     readonly jitter: boolean;
 }
 
+const MIN_ATTEMPTS = 1;
+const MIN_DELAY_MS = 0;
+const EXPONENTIAL_BACKOFF_BASE = 2;
+const EQUAL_JITTER_DIVISOR = 2;
+const MILLISECONDS_PER_SECOND = 1_000;
+
 export class RetryPolicy {
     private readonly random: () => number;
 
@@ -14,14 +20,14 @@ export class RetryPolicy {
     ) {
         if (
             !Number.isSafeInteger(config.maxAttempts) ||
-            config.maxAttempts < 1
+            config.maxAttempts < MIN_ATTEMPTS
         ) {
             throw new RangeError("maxAttempts must be a positive integer");
         }
 
         if (
             !Number.isSafeInteger(config.baseDelayMs) ||
-            config.baseDelayMs < 0
+            config.baseDelayMs < MIN_DELAY_MS
         ) {
             throw new RangeError(
                 "baseDelayMs must be a non-negative integer",
@@ -49,35 +55,50 @@ export class RetryPolicy {
     }
 
     calculateDelayMs(attempt: number, retryAfterMs?: number): number {
-        const normalizedAttempt = Math.max(1, Math.floor(attempt));
+        const normalizedAttempt = Math.max(MIN_ATTEMPTS, Math.floor(attempt));
+        const exponent = normalizedAttempt - MIN_ATTEMPTS;
         const exponential = Math.min(
             this.config.maxDelayMs,
-            this.config.baseDelayMs * Math.pow(2, normalizedAttempt - 1),
+            this.config.baseDelayMs * Math.pow(EXPONENTIAL_BACKOFF_BASE, exponent),
         );
 
-        let delay = exponential;
+        const jittered = this.applyJitter(exponential);
+        const withRetryAfter = this.applyRetryAfter(jittered, retryAfterMs);
 
-        if (this.config.jitter && delay > 0) {
-            // Equal jitter: [delay / 2, delay] to prevent synchronized retry storms
-            const half = delay / 2;
-            delay = Math.floor(half + this.random() * half);
-        }
-
-        if (
-            retryAfterMs !== undefined &&
-            Number.isFinite(retryAfterMs) &&
-            retryAfterMs > 0
-        ) {
-            delay = Math.min(
-                this.config.maxDelayMs,
-                Math.max(delay, Math.floor(retryAfterMs)),
-            );
-        }
-
-        return Math.max(0, Math.min(this.config.maxDelayMs, delay));
+        return Math.max(
+            MIN_DELAY_MS,
+            Math.min(this.config.maxDelayMs, withRetryAfter),
+        );
     }
 
     calculateDelaySeconds(attempt: number, retryAfterMs?: number): number {
-        return Math.ceil(this.calculateDelayMs(attempt, retryAfterMs) / 1000);
+        return Math.ceil(
+            this.calculateDelayMs(attempt, retryAfterMs) /
+                MILLISECONDS_PER_SECOND,
+        );
+    }
+
+    private applyJitter(delayMs: number): number {
+        if (!this.config.jitter || delayMs <= MIN_DELAY_MS) {
+            return delayMs;
+        }
+
+        const half = delayMs / EQUAL_JITTER_DIVISOR;
+        return Math.floor(half + this.random() * half);
+    }
+
+    private applyRetryAfter(delayMs: number, retryAfterMs?: number): number {
+        if (
+            retryAfterMs === undefined ||
+            !Number.isFinite(retryAfterMs) ||
+            retryAfterMs <= MIN_DELAY_MS
+        ) {
+            return delayMs;
+        }
+
+        return Math.min(
+            this.config.maxDelayMs,
+            Math.max(delayMs, Math.floor(retryAfterMs)),
+        );
     }
 }

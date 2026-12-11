@@ -4,6 +4,9 @@ import type {
 } from "../ports/event-publisher";
 import type { EventOutbox } from "../ports/outbox";
 
+const DEFAULT_FLUSH_LIMIT = 50;
+const PUBLISH_FAILURE_REASON = "Event publication failed";
+
 export interface OutboxFlushSummary {
     readonly fetched: number;
     readonly published: number;
@@ -19,37 +22,19 @@ export class OutboxDispatcher {
 
     async enqueueAndPublish(event: OutboundEvent): Promise<boolean> {
         await this.outbox.enqueue(event, this.now());
-
-        try {
-            await this.publisher.publish(event);
-            await this.outbox.markPublished(event.id, this.now());
-            return true;
-        } catch {
-            await this.outbox.markPublishFailed(
-                event.id,
-                "Event publication failed",
-                this.now(),
-            );
-            return false;
-        }
+        return this.tryPublish(event.id, event);
     }
 
-    async flush(limit = 50): Promise<OutboxFlushSummary> {
+    async flush(limit = DEFAULT_FLUSH_LIMIT): Promise<OutboxFlushSummary> {
         const pending = await this.outbox.fetchPending(limit);
         let published = 0;
         let failed = 0;
 
         for (const entry of pending) {
-            try {
-                await this.publisher.publish(entry.event);
-                await this.outbox.markPublished(entry.eventId, this.now());
+            const ok = await this.tryPublish(entry.eventId, entry.event);
+            if (ok) {
                 published++;
-            } catch {
-                await this.outbox.markPublishFailed(
-                    entry.eventId,
-                    "Event publication failed",
-                    this.now(),
-                );
+            } else {
                 failed++;
             }
         }
@@ -59,5 +44,23 @@ export class OutboxDispatcher {
             published,
             failed,
         };
+    }
+
+    private async tryPublish(
+        eventId: string,
+        event: OutboundEvent,
+    ): Promise<boolean> {
+        try {
+            await this.publisher.publish(event);
+            await this.outbox.markPublished(eventId, this.now());
+            return true;
+        } catch {
+            await this.outbox.markPublishFailed(
+                eventId,
+                PUBLISH_FAILURE_REASON,
+                this.now(),
+            );
+            return false;
+        }
     }
 }

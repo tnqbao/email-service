@@ -1,4 +1,5 @@
 import type { SendCommand } from "../commands/send";
+import { ERROR_CODES, ERROR_REASONS, type ErrorCode } from "../errors/codes";
 import {
     ClaimInProgressError,
     IdempotencyConflictError,
@@ -22,7 +23,45 @@ export interface SendUseCaseOptions {
     readonly metrics?: MetricsRecorder;
 }
 
+interface FailureClassification {
+    readonly isPermanent: boolean;
+    readonly errorCode: ErrorCode;
+    readonly errorReason: string;
+}
+
 const DEFAULT_LEASE_DURATION_MS = 60_000;
+
+function classifySendFailure(error: unknown): FailureClassification {
+    if (error instanceof DomainError) {
+        return {
+            isPermanent: true,
+            errorCode: ERROR_CODES.DOMAIN_ERROR,
+            errorReason: ERROR_REASONS[ERROR_CODES.DOMAIN_ERROR],
+        };
+    }
+
+    if (error instanceof RendererError) {
+        return {
+            isPermanent: true,
+            errorCode: ERROR_CODES.RENDERER_ERROR,
+            errorReason: ERROR_REASONS[ERROR_CODES.RENDERER_ERROR],
+        };
+    }
+
+    if (error instanceof ProviderError) {
+        return {
+            isPermanent: !error.retryable,
+            errorCode: ERROR_CODES.PROVIDER_ERROR,
+            errorReason: ERROR_REASONS[ERROR_CODES.PROVIDER_ERROR],
+        };
+    }
+
+    return {
+        isPermanent: false,
+        errorCode: ERROR_CODES.INTERNAL_ERROR,
+        errorReason: ERROR_REASONS[ERROR_CODES.INTERNAL_ERROR],
+    };
+}
 
 export class SendUseCase {
     private readonly leaseDurationMs: number;
@@ -51,6 +90,13 @@ export class SendUseCase {
             return this.renderAndSend(command);
         }
 
+        return this.executeWithIdempotency(command, this.repository);
+    }
+
+    private async executeWithIdempotency(
+        command: SendCommand,
+        repository: EmailRepository,
+    ): Promise<SendResult> {
         const payloadHash = await hashPayload({
             to: command.to,
             template: command.template,
@@ -58,7 +104,7 @@ export class SendUseCase {
         });
 
         const ownerId = this.generateOwnerId();
-        const claim = await this.repository.claim({
+        const claim = await repository.claim({
             requestSource: command.requestSource,
             requestId: command.requestId,
             payloadHash,
@@ -81,48 +127,70 @@ export class SendUseCase {
 
             case "payload_conflict":
                 throw new IdempotencyConflictError(
-                    "Conflicting payload for existing request identity",
+                    ERROR_REASONS[ERROR_CODES.PAYLOAD_CONFLICT],
                 );
 
             case "in_progress":
                 throw new ClaimInProgressError(
-                    "Request is already being processed",
+                    ERROR_REASONS[ERROR_CODES.CLAIM_IN_PROGRESS],
                     claim.leaseExpiresAt,
                 );
 
             case "claimed":
-                break;
+                return this.processClaimedRequest(command, repository, ownerId);
         }
+    }
 
+    private async processClaimedRequest(
+        command: SendCommand,
+        repository: EmailRepository,
+        ownerId: string,
+    ): Promise<SendResult> {
         this.metrics?.incrementActiveClaims();
-        let result: SendResult;
 
         try {
-            try {
-                result = await this.renderAndSend(command);
-            } catch (error: unknown) {
-                await this.recordFailure(command, ownerId, error);
-                throw error;
-            }
-
-            const transition = await this.repository.markSent({
-                requestSource: command.requestSource,
-                requestId: command.requestId,
+            const result = await this.sendOrRecordFailure(
+                command,
+                repository,
                 ownerId,
-                provider: result.provider,
-                messageId: result.messageId,
-                nowMs: this.now(),
-            });
-
-            if (transition === "stale_owner") {
-                throw new StaleClaimError(
-                    "Processing lease was lost before completion",
-                );
-            }
-
+            );
+            await this.commitSentState(command, repository, ownerId, result);
             return result;
         } finally {
             this.metrics?.decrementActiveClaims();
+        }
+    }
+
+    private async sendOrRecordFailure(
+        command: SendCommand,
+        repository: EmailRepository,
+        ownerId: string,
+    ): Promise<SendResult> {
+        try {
+            return await this.renderAndSend(command);
+        } catch (error: unknown) {
+            await this.recordFailure(command, repository, ownerId, error);
+            throw error;
+        }
+    }
+
+    private async commitSentState(
+        command: SendCommand,
+        repository: EmailRepository,
+        ownerId: string,
+        result: SendResult,
+    ): Promise<void> {
+        const transition = await repository.markSent({
+            requestSource: command.requestSource,
+            requestId: command.requestId,
+            ownerId,
+            provider: result.provider,
+            messageId: result.messageId,
+            nowMs: this.now(),
+        });
+
+        if (transition === "stale_owner") {
+            throw new StaleClaimError(ERROR_REASONS[ERROR_CODES.STALE_CLAIM]);
         }
     }
 
@@ -135,16 +203,11 @@ export class SendUseCase {
         );
 
         const message: EmailMessage = {
-            id: JSON.stringify([
-                command.requestSource,
-                command.requestId,
-            ]),
+            id: JSON.stringify([command.requestSource, command.requestId]),
             to,
             subject: rendered.subject,
             html: rendered.html,
-            ...(rendered.text !== undefined
-                ? { text: rendered.text }
-                : {}),
+            ...(rendered.text !== undefined ? { text: rendered.text } : {}),
         };
 
         const providerStart = this.now();
@@ -157,51 +220,25 @@ export class SendUseCase {
 
     private async recordFailure(
         command: SendCommand,
+        repository: EmailRepository,
         ownerId: string,
         error: unknown,
     ): Promise<void> {
-        if (!this.repository) {
-            return;
-        }
-
-        const isPermanent =
-            error instanceof DomainError ||
-            error instanceof RendererError ||
-            (error instanceof ProviderError && !error.retryable);
-
-        const errorCode =
-            error instanceof DomainError
-                ? "DOMAIN_ERROR"
-                : error instanceof RendererError
-                  ? "RENDERER_ERROR"
-                  : error instanceof ProviderError
-                    ? "PROVIDER_ERROR"
-                    : "INTERNAL_ERROR";
-
-        const errorReason =
-            error instanceof DomainError
-                ? "Invalid email message"
-                : error instanceof RendererError
-                  ? "Failed to render email template"
-                  : error instanceof ProviderError
-                    ? "Email provider request failed"
-                    : "Unexpected processing error";
-
+        const classification = classifySendFailure(error);
         const payload = {
             requestSource: command.requestSource,
             requestId: command.requestId,
             ownerId,
-            errorCode,
-            errorReason,
+            errorCode: classification.errorCode,
+            errorReason: classification.errorReason,
             nowMs: this.now(),
         };
 
         try {
-            if (isPermanent) {
-                await this.repository.markFailed(payload);
-            } else {
-                await this.repository.markRetryableFailed(payload);
-            }
+            const transition = classification.isPermanent
+                ? repository.markFailed(payload)
+                : repository.markRetryableFailed(payload);
+            await transition;
         } catch {
             // Preserve original failure; lease expiration guarantees recovery
         }

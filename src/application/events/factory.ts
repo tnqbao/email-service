@@ -5,6 +5,10 @@ import {
 import { sentSchema, type SentEvent } from "@/contracts/events/sent";
 import { hashPayload } from "@/shared/hash/payload";
 
+const CLOUDEVENTS_SPEC_VERSION = "1.0" as const;
+const JSON_CONTENT_TYPE = "application/json" as const;
+const EVENT_ID_HASH_LENGTH = 32;
+
 export interface CreateSentEventInput {
     readonly serviceSource: string;
     readonly requestId: string;
@@ -36,7 +40,7 @@ export async function createStableEventId(
         requestId,
     });
 
-    return `${eventType}:${hash.slice(0, 32)}`;
+    return `${eventType}:${hash.slice(0, EVENT_ID_HASH_LENGTH)}`;
 }
 
 export async function createSentEvent(
@@ -50,12 +54,12 @@ export async function createSentEvent(
     );
 
     return sentSchema.parse({
-        specversion: "1.0",
+        specversion: CLOUDEVENTS_SPEC_VERSION,
         id,
         source: input.serviceSource,
         type: "email.sent",
         time: timestamp,
-        datacontenttype: "application/json",
+        datacontenttype: JSON_CONTENT_TYPE,
         data: {
             requestId: input.requestId,
             requestSource: input.requestSource,
@@ -78,12 +82,12 @@ export async function createFailedEvent(
     );
 
     return failedSchema.parse({
-        specversion: "1.0",
+        specversion: CLOUDEVENTS_SPEC_VERSION,
         id,
         source: input.serviceSource,
         type: "email.failed",
         time: timestamp,
-        datacontenttype: "application/json",
+        datacontenttype: JSON_CONTENT_TYPE,
         data: {
             requestId: input.requestId,
             requestSource: input.requestSource,

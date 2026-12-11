@@ -2,70 +2,97 @@ import { z } from "zod";
 
 const STRICT_INT_REGEX = /^-?\d+$/;
 
-function parseStrictInt(fieldName: string, min: number, max?: number) {
+const BOOLEAN_TRUE_VALUES = new Set(["true", "1"]);
+const BOOLEAN_FALSE_VALUES = new Set(["false", "0"]);
+
+export const CONFIG_DEFAULTS = {
+    EMAIL_PROVIDER: "resend",
+    REQUEST_TIMEOUT_MS: 10_000,
+    WORKER_CONCURRENCY: 5,
+    RETRY_MAX_ATTEMPTS: 5,
+    RETRY_BASE_DELAY_MS: 5_000,
+    RETRY_MAX_DELAY_MS: 300_000,
+    RETRY_JITTER: true,
+    LOG_LEVEL: "info",
+    LOG_ENABLED: true,
+    LEASE_DURATION_MS: 60_000,
+    SERVICE_SOURCE: "email-service",
+} as const;
+
+export const CONFIG_LIMITS = {
+    REQUEST_TIMEOUT_MS: { MIN: 100, MAX: 120_000 },
+    WORKER_CONCURRENCY: { MIN: 1, MAX: 100 },
+    RETRY_MAX_ATTEMPTS: { MIN: 1, MAX: 20 },
+    RETRY_BASE_DELAY_MS: { MIN: 100, MAX: 3_600_000 },
+    RETRY_MAX_DELAY_MS: { MIN: 1_000, MAX: 43_200_000 },
+    LEASE_DURATION_MS: { MIN: 5_000, MAX: 3_600_000 },
+} as const;
+
+function parseIntegerValue(val: number | string): number | null {
+    if (typeof val === "number") {
+        return Number.isSafeInteger(val) ? val : null;
+    }
+
+    const trimmed = val.trim();
+    if (!STRICT_INT_REGEX.test(trimmed)) {
+        return null;
+    }
+
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parseStrictInt(fieldName: string, min: number, max: number) {
     return z
         .union([z.number(), z.string()])
         .transform((val, ctx): number => {
-            if (typeof val === "number") {
-                if (!Number.isSafeInteger(val)) {
-                    ctx.addIssue({
-                        code: "custom",
-                        message: `${fieldName} must be a safe integer`,
-                    });
-                    return z.NEVER;
-                }
-                return val;
-            }
-
-            const trimmed = val.trim();
-            if (!STRICT_INT_REGEX.test(trimmed)) {
+            const parsed = parseIntegerValue(val);
+            if (parsed === null) {
                 ctx.addIssue({
                     code: "custom",
-                    message: `${fieldName} must be a valid integer string`,
+                    message: `${fieldName} must be a valid safe integer`,
                 });
                 return z.NEVER;
             }
-
-            const parsed = Number(trimmed);
-            if (!Number.isSafeInteger(parsed)) {
-                ctx.addIssue({
-                    code: "custom",
-                    message: `${fieldName} must be a safe integer`,
-                });
-                return z.NEVER;
-            }
-
             return parsed;
         })
         .refine(n => n >= min, {
             message: `${fieldName} must be at least ${min}`,
         })
-        .refine(n => (max === undefined ? true : n <= max), {
+        .refine(n => n <= max, {
             message: `${fieldName} must be at most ${max}`,
         });
+}
+
+function parseBooleanValue(val: boolean | string): boolean | null {
+    if (typeof val === "boolean") {
+        return val;
+    }
+
+    const normalized = val.trim().toLowerCase();
+    if (BOOLEAN_TRUE_VALUES.has(normalized)) {
+        return true;
+    }
+    if (BOOLEAN_FALSE_VALUES.has(normalized)) {
+        return false;
+    }
+
+    return null;
 }
 
 function parseStrictBoolean(fieldName: string) {
     return z
         .union([z.boolean(), z.string()])
         .transform((val, ctx): boolean => {
-            if (typeof val === "boolean") {
-                return val;
+            const parsed = parseBooleanValue(val);
+            if (parsed === null) {
+                ctx.addIssue({
+                    code: "custom",
+                    message: `${fieldName} must be a valid boolean ("true", "false", "1", "0")`,
+                });
+                return z.NEVER;
             }
-
-            const normalized = val.trim().toLowerCase();
-            if (normalized === "true" || normalized === "1") {
-                return true;
-            }
-            if (normalized === "false" || normalized === "0") {
-                return false;
-            }
-
-            ctx.addIssue({
-                code: "custom",
-                message: `${fieldName} must be a valid boolean ("true", "false", "1", "0")`,
-            });
-            return z.NEVER;
+            return parsed;
         });
 }
 
@@ -73,55 +100,58 @@ const rawEnvSchema = z
     .object({
         EMAIL_PROVIDER: z
             .enum(["resend", "ses", "smtp"])
-            .default("resend"),
+            .default(CONFIG_DEFAULTS.EMAIL_PROVIDER),
         EMAIL_FROM: z.string().trim().min(1),
         RESEND_API_KEY: z.string().trim().min(1).optional(),
         REQUEST_TIMEOUT_MS: parseStrictInt(
             "REQUEST_TIMEOUT_MS",
-            100,
-            120_000,
-        ).default(10_000),
+            CONFIG_LIMITS.REQUEST_TIMEOUT_MS.MIN,
+            CONFIG_LIMITS.REQUEST_TIMEOUT_MS.MAX,
+        ).default(CONFIG_DEFAULTS.REQUEST_TIMEOUT_MS),
         WORKER_CONCURRENCY: parseStrictInt(
             "WORKER_CONCURRENCY",
-            1,
-            100,
-        ).default(5),
+            CONFIG_LIMITS.WORKER_CONCURRENCY.MIN,
+            CONFIG_LIMITS.WORKER_CONCURRENCY.MAX,
+        ).default(CONFIG_DEFAULTS.WORKER_CONCURRENCY),
         RETRY_MAX_ATTEMPTS: parseStrictInt(
             "RETRY_MAX_ATTEMPTS",
-            1,
-            20,
-        ).default(5),
+            CONFIG_LIMITS.RETRY_MAX_ATTEMPTS.MIN,
+            CONFIG_LIMITS.RETRY_MAX_ATTEMPTS.MAX,
+        ).default(CONFIG_DEFAULTS.RETRY_MAX_ATTEMPTS),
         RETRY_BASE_DELAY_MS: parseStrictInt(
             "RETRY_BASE_DELAY_MS",
-            100,
-            3_600_000,
-        ).default(5_000),
+            CONFIG_LIMITS.RETRY_BASE_DELAY_MS.MIN,
+            CONFIG_LIMITS.RETRY_BASE_DELAY_MS.MAX,
+        ).default(CONFIG_DEFAULTS.RETRY_BASE_DELAY_MS),
         RETRY_MAX_DELAY_MS: parseStrictInt(
             "RETRY_MAX_DELAY_MS",
-            1_000,
-            43_200_000,
-        ).default(300_000),
-        RETRY_JITTER: parseStrictBoolean("RETRY_JITTER").default(true),
+            CONFIG_LIMITS.RETRY_MAX_DELAY_MS.MIN,
+            CONFIG_LIMITS.RETRY_MAX_DELAY_MS.MAX,
+        ).default(CONFIG_DEFAULTS.RETRY_MAX_DELAY_MS),
+        RETRY_JITTER: parseStrictBoolean("RETRY_JITTER").default(
+            CONFIG_DEFAULTS.RETRY_JITTER,
+        ),
         LOG_LEVEL: z
             .enum(["debug", "info", "warn", "error"])
-            .default("info"),
-        LOG_ENABLED: parseStrictBoolean("LOG_ENABLED").default(true),
+            .default(CONFIG_DEFAULTS.LOG_LEVEL),
+        LOG_ENABLED: parseStrictBoolean("LOG_ENABLED").default(
+            CONFIG_DEFAULTS.LOG_ENABLED,
+        ),
         LEASE_DURATION_MS: parseStrictInt(
             "LEASE_DURATION_MS",
-            5_000,
-            3_600_000,
-        ).default(60_000),
+            CONFIG_LIMITS.LEASE_DURATION_MS.MIN,
+            CONFIG_LIMITS.LEASE_DURATION_MS.MAX,
+        ).default(CONFIG_DEFAULTS.LEASE_DURATION_MS),
         SERVICE_SOURCE: z
             .string()
             .trim()
             .min(1)
-            .default("email-service"),
+            .default(CONFIG_DEFAULTS.SERVICE_SOURCE),
     })
     .superRefine((data, ctx) => {
-        if (
-            data.EMAIL_PROVIDER === "resend" &&
-            (!data.RESEND_API_KEY || data.RESEND_API_KEY.length === 0)
-        ) {
+        const missingResendKey =
+            data.EMAIL_PROVIDER === "resend" && !data.RESEND_API_KEY;
+        if (missingResendKey) {
             ctx.addIssue({
                 code: "custom",
                 path: ["RESEND_API_KEY"],

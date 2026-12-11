@@ -4,6 +4,7 @@ import type {
     QueueRetryOptions,
 } from "@cloudflare/workers-types";
 
+import { ERROR_CODES } from "@/application/errors/codes";
 import type { ProcessingResult } from "@/application/processors/result";
 import type { WorkerPool } from "@/shared/concurrency/pool";
 import type { Logger } from "@/shared/logger/logger";
@@ -44,6 +45,8 @@ export interface CloudflareQueueConsumerOptions {
     readonly metrics?: MetricsRecorder;
 }
 
+const DEFAULT_RETRY_DELAY_SECONDS = 30;
+const MIN_CLOUDFLARE_RETRY_DELAY_SECONDS = 0;
 const MAX_CLOUDFLARE_RETRY_DELAY_SECONDS = 43_200;
 
 export class CloudflareQueueConsumer {
@@ -55,7 +58,7 @@ export class CloudflareQueueConsumer {
         private readonly options: CloudflareQueueConsumerOptions = {},
     ) {
         this.defaultRetryDelaySeconds =
-            options.defaultRetryDelaySeconds ?? 30;
+            options.defaultRetryDelaySeconds ?? DEFAULT_RETRY_DELAY_SECONDS;
     }
 
     async consume(batch: MessageBatch<unknown>): Promise<void> {
@@ -73,81 +76,69 @@ export class CloudflareQueueConsumer {
         );
     }
 
-    private async handleMessage(
-        message: Message<unknown>,
-    ): Promise<void> {
+    private async handleMessage(message: Message<unknown>): Promise<void> {
         const startedAt = Date.now();
-        let result: ProcessingResult;
+        const result = await this.invokeProcessor(message, startedAt);
 
-        try {
-            result = await this.processor.process(message.body, {
-                attempt: message.attempts,
-            });
-        } catch {
-            this.options.metrics?.incrementRetry();
-            this.options.metrics?.recordProcessingLatency(
-                Date.now() - startedAt,
-            );
-            this.options.logger?.error("Unexpected queue adapter failure", {
-                queueMessageId: message.id,
-                attempt: message.attempts,
-                status: "retry",
-                errorCode: "ADAPTER_ERROR",
-                durationMs: Date.now() - startedAt,
-            });
-            this.retryMessage(message);
+        if (result === null) {
             return;
         }
 
         const durationMs = Date.now() - startedAt;
         this.options.metrics?.recordProcessingLatency(durationMs);
 
+        await this.dispatchResult(message, result, durationMs);
+    }
+
+    private async invokeProcessor(
+        message: Message<unknown>,
+        startedAt: number,
+    ): Promise<ProcessingResult | null> {
+        try {
+            return await this.processor.process(message.body, {
+                attempt: message.attempts,
+            });
+        } catch {
+            const durationMs = Date.now() - startedAt;
+            this.options.metrics?.incrementRetry();
+            this.options.metrics?.recordProcessingLatency(durationMs);
+            this.options.logger?.error("Unexpected queue adapter failure", {
+                queueMessageId: message.id,
+                attempt: message.attempts,
+                status: "retry",
+                errorCode: ERROR_CODES.ADAPTER_ERROR,
+                durationMs,
+            });
+            this.retryMessage(message);
+            return null;
+        }
+    }
+
+    private async dispatchResult(
+        message: Message<unknown>,
+        result: ProcessingResult,
+        durationMs: number,
+    ): Promise<void> {
         switch (result.status) {
-            case "success": {
-                this.options.metrics?.incrementSucceeded();
-                this.options.logger?.info("Message processed successfully", {
-                    queueMessageId: message.id,
-                    attempt: message.attempts,
-                    provider: result.result.provider,
-                    status: "success",
+            case "success":
+                this.acknowledgeSuccess(
+                    message,
+                    result.result.provider,
                     durationMs,
-                });
-                message.ack();
+                );
                 return;
-            }
 
-            case "retry": {
-                const canRetry =
-                    this.options.retryDelayCalculator?.shouldRetry
-                        ? this.options.retryDelayCalculator.shouldRetry(
-                              message.attempts,
-                              true,
-                          )
-                        : true;
-
-                if (!canRetry) {
-                    await this.handleTerminalFailure(
-                        message,
-                        result.code,
-                        result.reason,
-                        durationMs,
-                    );
-                    return;
-                }
-
-                this.options.metrics?.incrementRetry();
-                this.options.logger?.warn("Message scheduled for retry", {
-                    queueMessageId: message.id,
-                    attempt: message.attempts,
-                    status: "retry",
-                    errorCode: result.code,
+            case "retry":
+                await this.handleRetryResult(
+                    message,
+                    result.code,
+                    result.reason,
                     durationMs,
-                });
-                this.retryMessage(message, result.retryAfterMs);
+                    result.retryAfterMs,
+                );
                 return;
-            }
 
-            case "failed": {
+            case "failed":
                 await this.handleTerminalFailure(
                     message,
                     result.code,
@@ -155,8 +146,59 @@ export class CloudflareQueueConsumer {
                     durationMs,
                 );
                 return;
-            }
         }
+    }
+
+    private acknowledgeSuccess(
+        message: Message<unknown>,
+        provider: string,
+        durationMs: number,
+    ): void {
+        this.options.metrics?.incrementSucceeded();
+        this.options.logger?.info("Message processed successfully", {
+            queueMessageId: message.id,
+            attempt: message.attempts,
+            provider,
+            status: "success",
+            durationMs,
+        });
+        message.ack();
+    }
+
+    private async handleRetryResult(
+        message: Message<unknown>,
+        code: string,
+        reason: string,
+        durationMs: number,
+        retryAfterMs?: number,
+    ): Promise<void> {
+        if (!this.canRetryMessage(message.attempts)) {
+            await this.handleTerminalFailure(message, code, reason, durationMs);
+            return;
+        }
+
+        this.options.metrics?.incrementRetry();
+        this.options.logger?.warn("Message scheduled for retry", {
+            queueMessageId: message.id,
+            attempt: message.attempts,
+            status: "retry",
+            errorCode: code,
+            durationMs,
+        });
+        this.retryMessage(message, retryAfterMs);
+    }
+
+    private canRetryMessage(attempts: number): boolean {
+        const shouldRetry = this.options.retryDelayCalculator?.shouldRetry;
+        if (!shouldRetry) {
+            return true;
+        }
+
+        return shouldRetry.call(
+            this.options.retryDelayCalculator,
+            attempts,
+            true,
+        );
     }
 
     private async handleTerminalFailure(
@@ -165,31 +207,14 @@ export class CloudflareQueueConsumer {
         reason: string,
         durationMs: number,
     ): Promise<void> {
-        if (this.options.terminalFailureHandler) {
-            try {
-                await this.options.terminalFailureHandler.handle({
-                    queueMessageId: message.id,
-                    attempts: message.attempts,
-                    code,
-                    reason,
-                    body: message.body,
-                });
-                this.options.metrics?.incrementDeadLetter();
-            } catch {
-                this.options.metrics?.incrementRetry();
-                this.options.logger?.error(
-                    "Failed to record terminal failure; retrying message",
-                    {
-                        queueMessageId: message.id,
-                        attempt: message.attempts,
-                        status: "retry",
-                        errorCode: "DLQ_ERROR",
-                        durationMs,
-                    },
-                );
-                this.retryMessage(message);
-                return;
-            }
+        const recorded = await this.recordTerminalFailure(
+            message,
+            code,
+            reason,
+            durationMs,
+        );
+        if (!recorded) {
+            return;
         }
 
         this.options.metrics?.incrementPermanentFailure();
@@ -201,6 +226,44 @@ export class CloudflareQueueConsumer {
             durationMs,
         });
         message.ack();
+    }
+
+    private async recordTerminalFailure(
+        message: Message<unknown>,
+        code: string,
+        reason: string,
+        durationMs: number,
+    ): Promise<boolean> {
+        const handler = this.options.terminalFailureHandler;
+        if (!handler) {
+            return true;
+        }
+
+        try {
+            await handler.handle({
+                queueMessageId: message.id,
+                attempts: message.attempts,
+                code,
+                reason,
+                body: message.body,
+            });
+            this.options.metrics?.incrementDeadLetter();
+            return true;
+        } catch {
+            this.options.metrics?.incrementRetry();
+            this.options.logger?.error(
+                "Failed to record terminal failure; retrying message",
+                {
+                    queueMessageId: message.id,
+                    attempt: message.attempts,
+                    status: "retry",
+                    errorCode: ERROR_CODES.DLQ_ERROR,
+                    durationMs,
+                },
+            );
+            this.retryMessage(message);
+            return false;
+        }
     }
 
     private retryMessage(
@@ -215,7 +278,7 @@ export class CloudflareQueueConsumer {
             : this.defaultRetryDelaySeconds;
 
         const delaySeconds = Math.min(
-            Math.max(0, Math.floor(rawDelay)),
+            Math.max(MIN_CLOUDFLARE_RETRY_DELAY_SECONDS, Math.floor(rawDelay)),
             MAX_CLOUDFLARE_RETRY_DELAY_SECONDS,
         );
 

@@ -16,6 +16,18 @@ export interface DeadLetterMessage {
     readonly failedAt: string;
 }
 
+function readNonEmptyString(
+    record: Record<string, unknown>,
+    key: string,
+): string | undefined {
+    const value = record[key];
+    if (typeof value !== "string" || value.length === 0) {
+        return undefined;
+    }
+
+    return value;
+}
+
 function extractSafeIdentity(body: unknown): {
     readonly requestSource?: string;
     readonly requestId?: string;
@@ -26,18 +38,9 @@ function extractSafeIdentity(body: unknown): {
     }
 
     const record = body as Record<string, unknown>;
-    const requestSource =
-        typeof record.source === "string" && record.source.length > 0
-            ? record.source
-            : undefined;
-    const requestId =
-        typeof record.id === "string" && record.id.length > 0
-            ? record.id
-            : undefined;
-    const eventType =
-        typeof record.type === "string" && record.type.length > 0
-            ? record.type
-            : undefined;
+    const requestSource = readNonEmptyString(record, "source");
+    const requestId = readNonEmptyString(record, "id");
+    const eventType = readNonEmptyString(record, "type");
 
     return {
         ...(requestSource !== undefined ? { requestSource } : {}),
