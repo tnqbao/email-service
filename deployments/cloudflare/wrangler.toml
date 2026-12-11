@@ -10,7 +10,7 @@ crons = ["*/5 * * * *"]
 
 [vars]
 EMAIL_PROVIDER = "resend"
-EMAIL_FROM = "noreply@example.com"
+EMAIL_FROM = "noreply@mail.gauas.com"
 REQUEST_TIMEOUT_MS = "10000"
 WORKER_CONCURRENCY = "5"
 RETRY_MAX_ATTEMPTS = "5"
