@@ -1,6 +1,6 @@
-export class Domain extends Error {
+export class DomainError extends Error {
     constructor(message: string) {
         super(message);
-        this.name = "Domain";
+        this.name = "DomainError";
     }
 }

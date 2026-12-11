@@ -1,4 +1,4 @@
-import { Domain } from "../errors/domain";
+import { DomainError } from "../errors/domain";
 
 export class EmailAddress {
     private constructor(public readonly value: string) {}
@@ -7,7 +7,7 @@ export class EmailAddress {
         const normalized = value.trim();
 
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
-            throw new Domain("Invalid email address");
+            throw new DomainError("Invalid email address");
         }
 
         return new EmailAddress(normalized);
