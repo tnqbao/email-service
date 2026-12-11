@@ -27,6 +27,7 @@ export interface TerminalFailureHandler {
 }
 
 export interface RetryDelayCalculator {
+    shouldRetry?(attempt: number, retryable: boolean): boolean;
     calculateDelaySeconds(
         attempt: number,
         retryAfterMs?: number,
@@ -87,30 +88,59 @@ export class CloudflareQueueConsumer {
             }
 
             case "retry": {
+                const canRetry =
+                    this.options.retryDelayCalculator?.shouldRetry
+                        ? this.options.retryDelayCalculator.shouldRetry(
+                              message.attempts,
+                              true,
+                          )
+                        : true;
+
+                if (!canRetry) {
+                    await this.handleTerminalFailure(
+                        message,
+                        result.code,
+                        result.reason,
+                    );
+                    return;
+                }
+
                 this.retryMessage(message, result.retryAfterMs);
                 return;
             }
 
             case "failed": {
-                if (this.options.terminalFailureHandler) {
-                    try {
-                        await this.options.terminalFailureHandler.handle({
-                            queueMessageId: message.id,
-                            attempts: message.attempts,
-                            code: result.code,
-                            reason: result.reason,
-                            body: message.body,
-                        });
-                    } catch {
-                        this.retryMessage(message);
-                        return;
-                    }
-                }
-
-                message.ack();
+                await this.handleTerminalFailure(
+                    message,
+                    result.code,
+                    result.reason,
+                );
                 return;
             }
         }
+    }
+
+    private async handleTerminalFailure(
+        message: Message<unknown>,
+        code: string,
+        reason: string,
+    ): Promise<void> {
+        if (this.options.terminalFailureHandler) {
+            try {
+                await this.options.terminalFailureHandler.handle({
+                    queueMessageId: message.id,
+                    attempts: message.attempts,
+                    code,
+                    reason,
+                    body: message.body,
+                });
+            } catch {
+                this.retryMessage(message);
+                return;
+            }
+        }
+
+        message.ack();
     }
 
     private retryMessage(
