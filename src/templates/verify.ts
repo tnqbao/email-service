@@ -1,4 +1,11 @@
+import { z } from "zod";
+
 import type { Template } from "./template";
+
+export const verifyVariablesSchema = z.object({
+    name: z.string().trim().min(1),
+    otp: z.string().trim().min(1),
+});
 
 export const verifyTemplate: Template = {
     subject: "Verify your account",
@@ -18,4 +25,6 @@ export const verifyTemplate: Template = {
 
         Please do not share this code with anyone.
     `,
+
+    variablesSchema: verifyVariablesSchema,
 };
