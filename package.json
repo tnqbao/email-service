@@ -1,0 +1,16 @@
+{
+  "name": "email-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-runtime email service following Hexagonal Architecture (Ports & Adapters)",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/bootstrap/standalone.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}
