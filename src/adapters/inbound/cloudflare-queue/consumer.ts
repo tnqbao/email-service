@@ -87,7 +87,7 @@ export class CloudflareQueueConsumer {
             }
 
             case "retry": {
-                this.retryMessage(message);
+                this.retryMessage(message, result.retryAfterMs);
                 return;
             }
 

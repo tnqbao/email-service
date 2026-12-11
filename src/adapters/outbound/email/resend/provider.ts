@@ -23,6 +23,30 @@ const responseSchema = z.object({
     id: z.string().min(1),
 });
 
+const errorBodySchema = z.object({
+    name: z.string().optional(),
+    message: z.string().optional(),
+});
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+    if (!headerValue) {
+        return undefined;
+    }
+
+    const trimmed = headerValue.trim();
+    if (/^\d+$/.test(trimmed)) {
+        return Number(trimmed) * 1000;
+    }
+
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+        const delta = parsedDate - Date.now();
+        return delta > 0 ? delta : 0;
+    }
+
+    return undefined;
+}
+
 export class ResendProvider implements EmailProvider {
     private static readonly NAME = "resend";
 
@@ -66,15 +90,24 @@ export class ResendProvider implements EmailProvider {
         }
 
         if (!response.ok) {
-            const retryable =
+            const retryAfterMs = parseRetryAfterMs(
+                response.headers.get("retry-after"),
+            );
+
+            let retryable =
                 response.status === 408 ||
                 response.status === 429 ||
                 response.status >= 500;
+
+            if (response.status === 409) {
+                retryable = await this.isRetryableConflict(response);
+            }
 
             throw new ProviderError(
                 `Provider returned HTTP ${response.status}`,
                 ResendProvider.NAME,
                 retryable,
+                retryAfterMs,
             );
         }
 
@@ -104,6 +137,23 @@ export class ResendProvider implements EmailProvider {
             messageId: result.data.id,
             provider: ResendProvider.NAME,
         };
+    }
+
+    private async isRetryableConflict(response: Response): Promise<boolean> {
+        try {
+            const body: unknown = await response.json();
+            const parsed = errorBodySchema.safeParse(body);
+            if (
+                parsed.success &&
+                parsed.data.name === "invalid_idempotent_request"
+            ) {
+                return false;
+            }
+        } catch {
+            // Treat unreadable 409 body as retryable concurrent conflict
+        }
+
+        return true;
     }
 
     private async createKey(id: string): Promise<string> {

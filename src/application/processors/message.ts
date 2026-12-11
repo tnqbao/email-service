@@ -7,6 +7,12 @@ import {
 } from "../../domain/errors/domain";
 
 import {
+    ClaimInProgressError,
+    IdempotencyConflictError,
+    StaleClaimError,
+} from "../errors/idempotency";
+
+import {
     ProviderError,
 } from "../errors/provider";
 
@@ -64,10 +70,19 @@ export class MessageProcessor {
         error: unknown,
     ): ProcessingResult {
         if (error instanceof ProviderError) {
+            if (error.retryable) {
+                return {
+                    status: "retry",
+                    code: "PROVIDER_ERROR",
+                    reason: "Email provider request failed",
+                    ...(error.retryAfterMs !== undefined
+                        ? { retryAfterMs: error.retryAfterMs }
+                        : {}),
+                };
+            }
+
             return {
-                status: error.retryable
-                    ? "retry"
-                    : "failed",
+                status: "failed",
                 code: "PROVIDER_ERROR",
                 reason: "Email provider request failed",
             };
@@ -86,6 +101,30 @@ export class MessageProcessor {
                 status: "failed",
                 code: "DOMAIN_ERROR",
                 reason: "Invalid email message",
+            };
+        }
+
+        if (error instanceof IdempotencyConflictError) {
+            return {
+                status: "failed",
+                code: "PAYLOAD_CONFLICT",
+                reason: "Conflicting payload for request identity",
+            };
+        }
+
+        if (error instanceof ClaimInProgressError) {
+            return {
+                status: "retry",
+                code: "CLAIM_IN_PROGRESS",
+                reason: "Request is already being processed",
+            };
+        }
+
+        if (error instanceof StaleClaimError) {
+            return {
+                status: "retry",
+                code: "STALE_CLAIM",
+                reason: "Processing lease was lost",
             };
         }
 
